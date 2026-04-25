@@ -1,8 +1,11 @@
-use cgfd_collector::{CgroupRow, Snapshot, TABLE_SPARK_WINDOW};
+use cgfd_collector::{CgroupRow, Snapshot, HISTORY_LEN, TABLE_SPARK_WINDOW};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
+use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, Wrap};
+use ratatui::widgets::{
+    Axis, Block, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, Wrap,
+};
 use ratatui::Frame;
 
 use super::app::{App, View};
@@ -362,6 +365,83 @@ fn render_tree(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(p, area);
 }
 
+/// Build a `(seconds-ago, value)` series from the trailing `window`
+/// samples of `history`. X is negative seconds (now = 0).
+fn chart_series(history: &std::collections::VecDeque<i64>, window: usize) -> Vec<(f64, f64)> {
+    let take = history.len().min(window);
+    let start = history.len() - take;
+    history
+        .iter()
+        .skip(start)
+        .enumerate()
+        .map(|(i, &v)| {
+            let age = -(take as f64 - 1.0 - i as f64); /* -window..0 */
+            (age, v as f64)
+        })
+        .collect()
+}
+
+fn render_chart(f: &mut Frame, area: Rect, title: &str, span_secs: f64, data: &[(f64, f64)]) {
+    /* Compute Y-bounds from the data plus a touch of headroom so the
+     * top line isn't right at the chart border. */
+    let mut y_min = 0.0_f64;
+    let mut y_max = data.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    if y_max <= 0.0 {
+        y_max = 1.0;
+    }
+    let y_span = (y_max - y_min).max(1.0);
+    y_max += y_span * 0.10;
+    y_min -= y_span * 0.05;
+    if y_min < 0.0 {
+        y_min = 0.0;
+    }
+
+    let dataset = Dataset::default()
+        .marker(symbols::Marker::Braille)
+        .graph_type(GraphType::Line)
+        .style(Style::default().fg(theme::ACCENT))
+        .data(data);
+
+    let span_label_left = if span_secs >= 3600.0 {
+        format!("-{:.0}h", span_secs / 3600.0)
+    } else {
+        format!("-{:.0}m", span_secs / 60.0)
+    };
+    let span_label_mid = if span_secs >= 3600.0 {
+        format!("-{:.0}m", span_secs / 60.0 / 2.0)
+    } else {
+        format!("-{:.0}m", span_secs / 60.0 / 2.0)
+    };
+
+    let chart = Chart::new(vec![dataset])
+        .block(Block::default().borders(Borders::ALL).title(title.to_string()))
+        .x_axis(
+            Axis::default()
+                .style(Style::default().fg(theme::DIM))
+                .bounds([-span_secs, 0.0])
+                .labels(vec![
+                    Span::raw(span_label_left),
+                    Span::raw(span_label_mid),
+                    Span::raw("now".to_string()),
+                ]),
+        )
+        .y_axis(
+            Axis::default()
+                .title(Span::styled("FDs", Style::default().fg(theme::DIM)))
+                .style(Style::default().fg(theme::DIM))
+                .bounds([y_min, y_max])
+                .labels(vec![
+                    Span::raw(format!("{:>5.0}", y_min)),
+                    Span::raw(format!("{:>5.0}", y_min + (y_max - y_min) * 0.25)),
+                    Span::raw(format!("{:>5.0}", (y_min + y_max) / 2.0)),
+                    Span::raw(format!("{:>5.0}", y_min + (y_max - y_min) * 0.75)),
+                    Span::raw(format!("{:>5.0}", y_max)),
+                ]),
+        );
+
+    f.render_widget(chart, area);
+}
+
 fn render_detail(f: &mut Frame, area: Rect, app: &App) {
     let row: Option<&CgroupRow> = app.snap.rows.get(app.selected);
     let Some(r) = row else {
@@ -376,14 +456,44 @@ fn render_detail(f: &mut Frame, area: Rect, app: &App) {
         format!("/{}", r.path.display())
     };
 
-    /* Layout: header (5 lines), then graph fills the rest. */
+    /* Layout: header (7 rows), 5-min chart (45% of remainder),
+     * 1-hour chart (rest). */
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(7),
+            Constraint::Percentage(45),
+            Constraint::Min(0),
+        ])
         .split(area);
 
     let history_len = r.history.len();
     let oldest_age_s = history_len.saturating_sub(1);
+
+    /* Cheap stats from the history. */
+    let recent_5min: Vec<i64> = r
+        .history
+        .iter()
+        .rev()
+        .take(TABLE_SPARK_WINDOW)
+        .copied()
+        .collect();
+    let max_5m = recent_5min.iter().copied().max().unwrap_or(0);
+    let min_5m = recent_5min.iter().copied().min().unwrap_or(0);
+    let avg_5m = if !recent_5min.is_empty() {
+        recent_5min.iter().sum::<i64>() / recent_5min.len() as i64
+    } else {
+        0
+    };
+
+    let max_1h = r.history.iter().copied().max().unwrap_or(0);
+    let min_1h = r.history.iter().copied().min().unwrap_or(0);
+    let avg_1h = if !r.history.is_empty() {
+        r.history.iter().sum::<i64>() / r.history.len() as i64
+    } else {
+        0
+    };
+
     let header_lines = vec![
         Line::from(vec![Span::styled(
             path,
@@ -391,16 +501,21 @@ fn render_detail(f: &mut Frame, area: Rect, app: &App) {
         )]),
         Line::from(format!("cgroup_id        : {}", r.id)),
         Line::from(format!(
-            "count (now)      : {} (raw {})",
-            r.count, r.raw_count
+            "count (now)      : {} (raw {})    Δ this tick: {:+}    share: {:.1}%",
+            r.count, r.raw_count, r.delta, r.pct_of_total
         )),
         Line::from(format!(
-            "delta this tick  : {:+}    share of system: {:.1}%",
-            r.delta, r.pct_of_total
+            "5 min   stats    : min={}  avg={}  max={}",
+            min_5m, avg_5m, max_5m
         )),
         Line::from(format!(
-            "history retained : {} samples ({}s, ≈{:.1} min)",
+            "1 hour  stats    : min={}  avg={}  max={}",
+            min_1h, avg_1h, max_1h
+        )),
+        Line::from(format!(
+            "history retained : {} / {} samples ({}s, ≈{:.1} min)",
             history_len,
+            HISTORY_LEN,
             oldest_age_s,
             oldest_age_s as f64 / 60.0
         )),
@@ -409,16 +524,11 @@ fn render_detail(f: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(header_lines).block(Block::default().borders(Borders::ALL).title("Detail"));
     f.render_widget(header, chunks[0]);
 
-    /* Render the full retained history with ratatui's Sparkline. It
-     * auto-aggregates to the available width using max bucketing. */
-    let data: Vec<u64> = r.history.iter().map(|&v| v.max(0) as u64).collect();
-    let spark = Sparkline::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("History (full retention, max-bucketed)"),
-        )
-        .data(data.as_slice())
-        .style(Style::default().fg(theme::ACCENT));
-    f.render_widget(spark, chunks[1]);
+    /* Past 5 min chart — 1 sample per col. */
+    let s5m = chart_series(&r.history, TABLE_SPARK_WINDOW);
+    render_chart(f, chunks[1], "Past 5 min", TABLE_SPARK_WINDOW as f64, &s5m);
+
+    /* Past 1 hour chart — full retention. */
+    let s1h = chart_series(&r.history, HISTORY_LEN);
+    render_chart(f, chunks[2], "Past 1 hour", HISTORY_LEN as f64, &s1h);
 }

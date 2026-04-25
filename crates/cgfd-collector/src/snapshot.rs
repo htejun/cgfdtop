@@ -110,9 +110,10 @@ impl History {
     }
 }
 
-/// 30 minutes at 1Hz tick — long enough that the detail view gives a
-/// useful sense of trend, short enough that per-cgroup memory stays
-/// bounded (~14 KB per cgroup at 8B/sample).
-pub const HISTORY_LEN: usize = 1800;
-/// Window the table view's compact sparkline covers (most-recent 5 min).
+/// 1 hour at 1Hz tick. Detail view plots two charts: the most-recent
+/// 5 min (`TABLE_SPARK_WINDOW`) and the full retention. ~28 KB per
+/// cgroup at 8B/sample.
+pub const HISTORY_LEN: usize = 3600;
+/// Window the table view's compact sparkline AND the detail view's
+/// short chart cover (most-recent 5 min).
 pub const TABLE_SPARK_WINDOW: usize = 300;
