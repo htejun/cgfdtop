@@ -55,6 +55,34 @@ So the tracker has to:
 3. **Synchronize the bootstrap walk with the runtime hooks** so that
    one doesn't double-count or miss events the other is reacting to.
 
+> **The bootstrap accounts for most of the BPF complexity in this
+> repo.** The bitmap / fd_array walk, the per-fd_table arena
+> spinlock table, the pointer-to-scalar launder via arena memory,
+> the iter→hook coordination, the `do_close_on_exec` and
+> `put_files_struct.part.0` workarounds for tail-coverage of
+> pre-existing fd_tables — all of it exists because we have to
+> reconstruct the *current* state of fd_tables that already exist
+> when the program loads.
+>
+> If you arrange to **load cgfdtop early in system startup — before
+> any user-space cgroup is populated and before any user task has
+> done its first `fd_install` — the bootstrap is unnecessary.** Every
+> fd_table the system ever has is then created via `dup_fd` (which
+> our hook captures) and torn down via `put_files_struct` (also
+> hooked); each install/close passes through our hooks; the count
+> is exact by construction. With that ordering, the BPF program
+> collapses to ~30 lines of trivial hot-path code: no iter, no
+> arena, no spinlock, no bitmap walks, no special hooks for
+> close-on-exec or hot/cold-split symbols.
+>
+> A practical deployment for a server or container host would be:
+> kexec'd-into-systemd → systemd unit ordered before everything
+> else (e.g., `Before=basic.target`, `DefaultDependencies=no`) →
+> cgfdtop loads BPF → systemd brings up the rest of userspace.
+> Anything started after that point is captured cleanly. The
+> bootstrap walk is only needed when retrofitting onto an
+> already-running system.
+
 ### Architecture
 
 ```
