@@ -8,6 +8,20 @@
 > bugs that the iterative test loop didn't surface. Treat it as
 > exploration, not as something to ship.
 
+> 🛈  **Most of the BPF complexity here is bootstrap, not steady
+> state.** The arena spinlock table, the fd_array walks, the
+> `do_close_on_exec` hook, the `put_files_struct.part.0` kprobe —
+> everything exists to reconstruct the current FD count of
+> *fd_tables that already exist when the program loads*. **If you
+> deploy cgfdtop early enough in system startup that no user-space
+> cgroup is populated yet (e.g., from a systemd unit ordered before
+> `basic.target`), the bootstrap walk is unnecessary and the BPF
+> program collapses to ~30 lines of trivial hot-path code** — no
+> iter, no arena, no spinlocks, no special-case hooks. The
+> bootstrap exists only to retrofit onto an already-running system.
+> See [Why it's hard](#why-its-hard) below for the full version of
+> this argument.
+
 Per-cgroup open file-descriptor count tracker. Two crates:
 
 - **`cgfd-collector`** — embeddable library that loads the BPF
@@ -64,24 +78,14 @@ So the tracker has to:
 > reconstruct the *current* state of fd_tables that already exist
 > when the program loads.
 >
-> If you arrange to **load cgfdtop early in system startup — before
-> any user-space cgroup is populated and before any user task has
-> done its first `fd_install` — the bootstrap is unnecessary.** Every
-> fd_table the system ever has is then created via `dup_fd` (which
-> our hook captures) and torn down via `put_files_struct` (also
-> hooked); each install/close passes through our hooks; the count
-> is exact by construction. With that ordering, the BPF program
-> collapses to ~30 lines of trivial hot-path code: no iter, no
-> arena, no spinlock, no bitmap walks, no special hooks for
-> close-on-exec or hot/cold-split symbols.
->
-> A practical deployment for a server or container host would be:
-> kexec'd-into-systemd → systemd unit ordered before everything
-> else (e.g., `Before=basic.target`, `DefaultDependencies=no`) →
-> cgfdtop loads BPF → systemd brings up the rest of userspace.
-> Anything started after that point is captured cleanly. The
-> bootstrap walk is only needed when retrofitting onto an
-> already-running system.
+> A practical "no bootstrap needed" deployment for a server or
+> container host would be: kexec'd-into-systemd → systemd unit
+> ordered before everything else (`Before=basic.target`,
+> `DefaultDependencies=no`) → cgfdtop loads BPF → systemd brings up
+> the rest of userspace. Anything started after that point is
+> captured cleanly via `dup_fd` (hooked) at fork and `fd_install` /
+> `close_fd` (hooked) per operation. The bootstrap walk is only
+> needed when retrofitting onto an already-running system.
 
 ### Architecture
 
