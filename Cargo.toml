@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cgfd-collector",
+    "crates/cgfdtop",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-2.0"
+authors = ["Tejun Heo <tj@kernel.org>"]
+
+[workspace.dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+libbpf-cargo = "=0.26.2"
+libbpf-rs = "=0.26.2"
+log = "0.4"
+plain = "0.2"
+thiserror = "1"
+
+[profile.release]
+debug = true
+lto = "thin"

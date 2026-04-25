@@ -1,0 +1,30 @@
+[package]
+name = "cgfd-collector"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Per-cgroup open-FD count collector built on libbpf-rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+libbpf-rs.workspace = true
+log.workspace = true
+plain.workspace = true
+thiserror.workspace = true
+inotify = "0.11"
+walkdir = "2"
+
+[build-dependencies]
+libbpf-cargo.workspace = true
+
+[[example]]
+name = "jsonl_dump"
+path = "examples/jsonl_dump.rs"
+
+[dev-dependencies]
+env_logger = "0.11"
