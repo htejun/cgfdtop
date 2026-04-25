@@ -1,12 +1,38 @@
 # cgfdtop
 
+Per-cgroup open file-descriptor count tracker (BPF + ratatui).
+
+![main table view, sorted by FDs](images/table.png)
+
+Detail view, two charts: the most-recent 5 min and the past hour,
+both with `FDs` Y axis labeled with actual values:
+
+![detail view with 5-min and 1-hour FD-count charts](images/detail.png)
+
+> 🚨  **This is a proof of concept, not a production tool.** The
+> current implementation attaches its hooks to *implementation
+> details* of the kernel's FD machinery: `fentry/fd_install`,
+> `fentry/file_close_fd_locked`, `fentry/do_close_on_exec`,
+> `fexit/dup_fd`, `fentry/put_files_struct`, and **a kprobe on
+> `put_files_struct.part.0`** — a symbol that only exists when GCC
+> happens to do hot/cold splitting on that function. Across kernel
+> versions, compiler versions, and `-O` levels, these hooks
+> *silently* gain or lose coverage; small build changes can turn a
+> stable observability tool into one that under-counts every
+> process exit. **For this to be a reliable, distro-portable tool,
+> the kernel needs four stable, documented `TRACE_EVENT`s on FD
+> install / close / fd_table-alloc / fd_table-free.** See [The
+> minimal kernel additions that would make this
+> trivial](#the-minimal-kernel-additions-that-would-make-this-trivial)
+> for the concrete proposal.
+
 > ⚠️  **AI-generated code.** This entire repo — BPF program, Rust
 > library, TUI, and tests — was written by Claude Code in an
 > interactive session. It compiles and passes its own stress tests
 > in `virtme-ng`, but it has **not been reviewed by a human**, has
-> **not been deployed to production**, and almost certainly contains
-> bugs that the iterative test loop didn't surface. Treat it as
-> exploration, not as something to ship.
+> **not been deployed to production**, and almost certainly
+> contains bugs that the iterative test loop didn't surface. Treat
+> it as exploration, not as something to ship.
 
 > 🛈  **Most of the BPF complexity here is bootstrap, not steady
 > state.** The arena spinlock table, the fd_array walks, the
@@ -22,7 +48,7 @@
 > See [Why it's hard](#why-its-hard) below for the full version of
 > this argument.
 
-Per-cgroup open file-descriptor count tracker. Two crates:
+Two crates:
 
 - **`cgfd-collector`** — embeddable library that loads the BPF
   program, watches `/sys/fs/cgroup` with inotify, and publishes

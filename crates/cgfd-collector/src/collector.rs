@@ -250,7 +250,7 @@ fn attach_with_optional_kprobe(skel: &mut MainSkel<'_>) -> Result<()> {
             }
             Err(e) => {
                 if name.contains("put_files_struct_part") {
-                    log::warn!(
+                    log::info!(
                         "optional kprobe '{}' could not attach (likely \
                          no .part.0 symbol on this kernel): {} — \
                          continuing; fentry/put_files_struct still covers \
