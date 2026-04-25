@@ -4,21 +4,6 @@ Per-cgroup open file-descriptor count tracker (BPF + ratatui).
 
 ![cgfdtop in action: table view, then Enter into the detail view with live FD-count charts](images/hero.gif)
 
-<details>
-<summary>Static screenshots (table view, detail view)</summary>
-
-Table view — sorted by FDs, history column shows the recent
-sparkline of each cgroup:
-
-![main table view](images/table.png)
-
-Detail view — two charts: the most-recent 5 min and the past hour,
-both with `FDs` Y axis labeled with actual values:
-
-![detail view with 5-min and 1-hour FD-count charts](images/detail.png)
-
-</details>
-
 > 🚨  **This is a proof of concept, not a production tool.** The
 > current implementation attaches its hooks to *implementation
 > details* of the kernel's FD machinery: `fentry/fd_install`,
