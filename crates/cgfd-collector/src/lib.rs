@@ -46,4 +46,4 @@ pub mod collector;
 pub mod snapshot;
 
 pub use collector::{Collector, CollectorBuilder, CollectorHandle};
-pub use snapshot::{CgroupRow, Health, Snapshot};
+pub use snapshot::{CgroupRow, Health, Snapshot, HISTORY_LEN, TABLE_SPARK_WINDOW};

@@ -18,7 +18,10 @@ pub struct CgroupRow {
     pub raw_count: i64,
     /// Percentage of `Snapshot::total_fds`.
     pub pct_of_total: f64,
-    /// Last N counts (oldest first). Length capped at 60 by default.
+    /// Last N counts (oldest first). At a 1 s tick this holds 30 min
+    /// of history per cgroup (`HISTORY_LEN = 1800`). The TUI's table
+    /// view aggregates the last 5 min into a sparkline; the detail
+    /// view shows the full window via ratatui's Sparkline widget.
     pub history: VecDeque<i64>,
     /// `count - previous count` for the most recent tick.
     pub delta: i64,
@@ -107,4 +110,9 @@ impl History {
     }
 }
 
-pub(crate) const HISTORY_LEN: usize = 60;
+/// 30 minutes at 1Hz tick — long enough that the detail view gives a
+/// useful sense of trend, short enough that per-cgroup memory stays
+/// bounded (~14 KB per cgroup at 8B/sample).
+pub const HISTORY_LEN: usize = 1800;
+/// Window the table view's compact sparkline covers (most-recent 5 min).
+pub const TABLE_SPARK_WINDOW: usize = 300;

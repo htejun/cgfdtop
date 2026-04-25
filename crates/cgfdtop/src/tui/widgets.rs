@@ -1,14 +1,14 @@
-use cgfd_collector::{CgroupRow, Snapshot};
+use cgfd_collector::{CgroupRow, Snapshot, TABLE_SPARK_WINDOW};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, Wrap};
 use ratatui::Frame;
 
 use super::app::{App, View};
 use super::theme;
 
-const SPARK_WIDTH: usize = 12;
+const SPARK_WIDTH: usize = 16;
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 const COL_FDS: u16 = 8;
@@ -16,21 +16,45 @@ const COL_PCT: u16 = 6;
 const COL_DELTA: u16 = 6;
 const COL_BAR: u16 = 20;
 
-fn sparkline(history: &[i64], width: usize) -> String {
-    if history.is_empty() {
+/// Compact sparkline: take the last `samples` from `history`, bucket
+/// them into `width` characters (each bucket = max of its samples so
+/// brief spikes don't disappear into a smoothing average).
+fn sparkline(history: &[i64], width: usize, samples: usize) -> String {
+    if history.is_empty() || width == 0 {
         return " ".repeat(width);
     }
-    let max = history.iter().copied().max().unwrap_or(1).max(1) as f64;
-    let mut s = String::with_capacity(width);
-    let take = history.len().min(width);
-    let skip = history.len() - take;
-    for &v in &history[skip..] {
-        let r = (v as f64) / max;
-        let idx = ((r * (SPARK_CHARS.len() - 1) as f64).round()) as usize;
-        s.push(SPARK_CHARS[idx.min(SPARK_CHARS.len() - 1)]);
+    let take = history.len().min(samples);
+    let start = history.len() - take;
+    let window = &history[start..];
+
+    if window.is_empty() {
+        return " ".repeat(width);
     }
-    while s.chars().count() < width {
-        s.push(' ');
+    let max_val = window.iter().copied().max().unwrap_or(1).max(1) as f64;
+
+    let mut s = String::with_capacity(width);
+    if window.len() <= width {
+        for &v in window {
+            let r = (v as f64) / max_val;
+            let idx = ((r * (SPARK_CHARS.len() - 1) as f64).round()) as usize;
+            s.push(SPARK_CHARS[idx.min(SPARK_CHARS.len() - 1)]);
+        }
+        while s.chars().count() < width {
+            s.push(' ');
+        }
+    } else {
+        for bucket in 0..width {
+            let lo = bucket * window.len() / width;
+            let hi = ((bucket + 1) * window.len() / width).max(lo + 1);
+            let v = window[lo..hi.min(window.len())]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let r = (v as f64) / max_val;
+            let idx = ((r * (SPARK_CHARS.len() - 1) as f64).round()) as usize;
+            s.push(SPARK_CHARS[idx.min(SPARK_CHARS.len() - 1)]);
+        }
     }
     s
 }
@@ -179,7 +203,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &App) {
             };
             let path = truncate_path(&p, path_w);
             let history: Vec<i64> = r.history.iter().copied().collect();
-            let spark = sparkline(&history, SPARK_WIDTH);
+            let spark = sparkline(&history, SPARK_WIDTH, TABLE_SPARK_WINDOW);
             let style = if i == app.selected {
                 theme::selected()
             } else {
@@ -207,7 +231,7 @@ fn render_table(f: &mut Frame, area: Rect, app: &App) {
     let table = Table::new(rows, widths).header(header).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Cgroups (History = recent FD-count sparkline, last ~60 ticks)"),
+            .title("Cgroups  (History = last 5 min, max-bucketed)"),
     );
     f.render_widget(table, area);
 }
@@ -340,32 +364,61 @@ fn render_tree(f: &mut Frame, area: Rect, app: &App) {
 
 fn render_detail(f: &mut Frame, area: Rect, app: &App) {
     let row: Option<&CgroupRow> = app.snap.rows.get(app.selected);
-    let body: Vec<Line> = match row {
-        None => vec![Line::from("no selection")],
-        Some(r) => {
-            let p = if r.path.as_os_str().is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}", r.path.display())
-            };
-            let history: Vec<i64> = r.history.iter().copied().collect();
-            let spark = sparkline(&history, area.width.saturating_sub(4) as usize);
-            vec![
-                Line::from(vec![Span::styled(
-                    p.clone(),
-                    Style::default().add_modifier(Modifier::BOLD).fg(theme::ACCENT),
-                )]),
-                Line::from(format!("cgroup_id   : {}", r.id)),
-                Line::from(format!("count       : {} (raw {})", r.count, r.raw_count)),
-                Line::from(format!(
-                    "delta this tick : {:+} ({:.1}% of system)",
-                    r.delta, r.pct_of_total
-                )),
-                Line::from(""),
-                Line::from(Span::raw(format!("history (sparkline): {}", spark))),
-            ]
-        }
+    let Some(r) = row else {
+        let p = Paragraph::new("no selection")
+            .block(Block::default().borders(Borders::ALL).title("Detail"));
+        f.render_widget(p, area);
+        return;
     };
-    let p = Paragraph::new(body).block(Block::default().borders(Borders::ALL).title("Detail"));
-    f.render_widget(p, area);
+    let path = if r.path.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", r.path.display())
+    };
+
+    /* Layout: header (5 lines), then graph fills the rest. */
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(0)])
+        .split(area);
+
+    let history_len = r.history.len();
+    let oldest_age_s = history_len.saturating_sub(1);
+    let header_lines = vec![
+        Line::from(vec![Span::styled(
+            path,
+            Style::default().add_modifier(Modifier::BOLD).fg(theme::ACCENT),
+        )]),
+        Line::from(format!("cgroup_id        : {}", r.id)),
+        Line::from(format!(
+            "count (now)      : {} (raw {})",
+            r.count, r.raw_count
+        )),
+        Line::from(format!(
+            "delta this tick  : {:+}    share of system: {:.1}%",
+            r.delta, r.pct_of_total
+        )),
+        Line::from(format!(
+            "history retained : {} samples ({}s, ≈{:.1} min)",
+            history_len,
+            oldest_age_s,
+            oldest_age_s as f64 / 60.0
+        )),
+    ];
+    let header =
+        Paragraph::new(header_lines).block(Block::default().borders(Borders::ALL).title("Detail"));
+    f.render_widget(header, chunks[0]);
+
+    /* Render the full retained history with ratatui's Sparkline. It
+     * auto-aggregates to the available width using max bucketing. */
+    let data: Vec<u64> = r.history.iter().map(|&v| v.max(0) as u64).collect();
+    let spark = Sparkline::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("History (full retention, max-bucketed)"),
+        )
+        .data(data.as_slice())
+        .style(Style::default().fg(theme::ACCENT));
+    f.render_widget(spark, chunks[1]);
 }
