@@ -1,8 +1,8 @@
 # Common helpers for cgfdtop stress tests.
 # shellcheck shell=bash
 
-BIN=/home/htejun/cgfdtop/target/release/examples/jsonl_dump
-RESULTS=/home/htejun/cgfdtop/results
+BIN=/home/htejun/os/cgfdtop/target/release/examples/jsonl_dump
+RESULTS=/home/htejun/os/cgfdtop/results
 PY=python3
 
 mkdir -p "$RESULTS"

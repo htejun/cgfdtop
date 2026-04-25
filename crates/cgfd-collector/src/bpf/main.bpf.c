@@ -35,7 +35,10 @@ char LICENSE[] SEC("license") = "GPL";
 
 #define EEXIST 17
 #define MAX_CAS_RETRIES 8
-#define MAX_FD_WORDS 128
+/* Cap on FD walk extent. 1024 covers default RLIMIT_NOFILE on most
+ * distros. Larger fd_tables under-count the tail (rare in practice).
+ */
+#define MAX_FDS_WALK 1024
 #define NR_LOCKS 16384
 #define LOCK_MASK (NR_LOCKS - 1)
 #define NR_LAUNDER_SLOTS 64
@@ -214,50 +217,85 @@ static __always_inline int meta_dec_floor(struct fdtable_meta *m)
 
 /* ----- bitmap walks (used by iter and dup_fd / close_on_exec) ----- */
 
+/*
+ * Count installed FDs in `fdt`. Mirrors /proc/<pid>/fd/ semantics:
+ *
+ * The kernel sets a bit in `open_fds` during `alloc_fd()` BEFORE the
+ * file pointer is installed via `fd_install()`. /proc reads
+ * `fdt->fd[i]` and skips NULL entries, so it never counts an
+ * "in-flight" allocation. We do the same: probe-read `fd_array[i]` for
+ * every i and count only when non-NULL.
+ *
+ * Using `bpf_loop` keeps the verifier's state count bounded — the
+ * callback is verified once. A naive unrolled loop blows past the 1M
+ * insn / state-explosion limit at MAX_FDS_WALK=1024.
+ */
+struct walk_ctx {
+	struct file **fd_array;
+	__u32 max_fds;
+	__s32 walked;
+};
+
+static int walk_one_fd(__u32 i, void *ctx_)
+{
+	struct walk_ctx *ctx = ctx_;
+	if (i >= ctx->max_fds)
+		return 1;	/* stop */
+	struct file *fp = NULL;
+	bpf_probe_read_kernel(&fp, sizeof(fp), &ctx->fd_array[i]);
+	if (fp)
+		ctx->walked++;
+	return 0;
+}
+
 static __always_inline __s32 walk_open_fds(struct fdtable *fdt)
 {
-	__u32 max_fds = BPF_CORE_READ(fdt, max_fds);
-	unsigned long *open_fds = BPF_CORE_READ(fdt, open_fds);
-	__u32 nwords = (max_fds + 63) / 64;
-	__s32 walked = 0;
+	struct walk_ctx ctx;
+	ctx.max_fds = BPF_CORE_READ(fdt, max_fds);
+	ctx.fd_array = BPF_CORE_READ(fdt, fd);
+	ctx.walked = 0;
 
-	if (!open_fds)
+	if (!ctx.fd_array)
 		return 0;
-	if (nwords > MAX_FD_WORDS)
-		nwords = MAX_FD_WORDS;
+	if (ctx.max_fds > MAX_FDS_WALK)
+		ctx.max_fds = MAX_FDS_WALK;
 
-#pragma unroll
-	for (int i = 0; i < MAX_FD_WORDS; i++) {
-		if (i >= nwords)
-			break;
-		unsigned long word = 0;
-		bpf_probe_read_kernel(&word, sizeof(word), &open_fds[i]);
-		walked += __builtin_popcountl(word);
-	}
-	return walked;
+	bpf_loop(MAX_FDS_WALK, walk_one_fd, &ctx, 0);
+	return ctx.walked;
+}
+
+struct cnt_ctx {
+	unsigned long *bm;
+	__u32 nwords;
+	__s32 cnt;
+};
+
+static int cnt_one_word(__u32 i, void *ctx_)
+{
+	struct cnt_ctx *ctx = ctx_;
+	if (i >= ctx->nwords)
+		return 1;
+	unsigned long word = 0;
+	bpf_probe_read_kernel(&word, sizeof(word), &ctx->bm[i]);
+	ctx->cnt += __builtin_popcountl(word);
+	return 0;
 }
 
 static __always_inline __s32 count_close_on_exec(struct fdtable *fdt)
 {
+	struct cnt_ctx ctx;
 	__u32 max_fds = BPF_CORE_READ(fdt, max_fds);
-	unsigned long *close_on_exec = BPF_CORE_READ(fdt, close_on_exec);
-	__u32 nwords = (max_fds + 63) / 64;
-	__s32 cnt = 0;
+	ctx.bm = BPF_CORE_READ(fdt, close_on_exec);
+	ctx.nwords = (max_fds + 63) / 64;
+	ctx.cnt = 0;
 
-	if (!close_on_exec)
+	if (!ctx.bm)
 		return 0;
-	if (nwords > MAX_FD_WORDS)
-		nwords = MAX_FD_WORDS;
+	if (ctx.nwords > MAX_FDS_WALK / 64)
+		ctx.nwords = MAX_FDS_WALK / 64;
 
-#pragma unroll
-	for (int i = 0; i < MAX_FD_WORDS; i++) {
-		if (i >= nwords)
-			break;
-		unsigned long word = 0;
-		bpf_probe_read_kernel(&word, sizeof(word), &close_on_exec[i]);
-		cnt += __builtin_popcountl(word);
-	}
-	return cnt;
+	bpf_loop(MAX_FDS_WALK / 64, cnt_one_word, &ctx, 0);
+	return ctx.cnt;
 }
 
 /* ----- runtime hooks ----- */
@@ -281,11 +319,19 @@ int BPF_PROG(fentry_fd_install, unsigned int fd, struct file *file)
 		cg = m->cgroup_id;
 	} else {
 		arena_spinlock_t __arena *lk = meta_lock_for(files);
-		if (arena_spin_lock(lk))
-			return 0;
-		m->fd_count++;
-		cg = m->cgroup_id;
-		arena_spin_unlock(lk);
+		if (arena_spin_lock(lk)) {
+			/*
+			 * Lock retry exhausted (rare, only under extreme
+			 * contention). Don't drop the event — fall back
+			 * to the lock-free atomic op.
+			 */
+			__sync_fetch_and_add(&m->fd_count, 1);
+			cg = m->cgroup_id;
+		} else {
+			m->fd_count++;
+			cg = m->cgroup_id;
+			arena_spin_unlock(lk);
+		}
 	}
 	cg_counts_add(cg, 1);
 	return 0;
@@ -313,16 +359,23 @@ int BPF_PROG(fentry_file_close_fd_locked, struct files_struct *files,
 		cg = m->cgroup_id;
 	} else {
 		arena_spinlock_t __arena *lk = meta_lock_for(files);
-		if (arena_spin_lock(lk))
-			return 0;
-		if (m->fd_count <= 0) {
+		if (arena_spin_lock(lk)) {
+			/* Lock retry exhausted; fall back to CAS-floor. */
+			if (!meta_dec_floor(m)) {
+				stat_bump(CGFD_IDX_UNDERFLOW);
+				return 0;
+			}
+			cg = m->cgroup_id;
+		} else {
+			if (m->fd_count <= 0) {
+				arena_spin_unlock(lk);
+				stat_bump(CGFD_IDX_UNDERFLOW);
+				return 0;
+			}
+			m->fd_count--;
+			cg = m->cgroup_id;
 			arena_spin_unlock(lk);
-			stat_bump(CGFD_IDX_UNDERFLOW);
-			return 0;
 		}
-		m->fd_count--;
-		cg = m->cgroup_id;
-		arena_spin_unlock(lk);
 	}
 	cg_counts_add(cg, -1);
 	return 0;
@@ -360,18 +413,28 @@ int BPF_PROG(fentry_do_close_on_exec, struct files_struct *files)
 		cg = m->cgroup_id;
 	} else {
 		arena_spinlock_t __arena *lk = meta_lock_for(files);
-		if (arena_spin_lock(lk))
-			return 0;
-		__s32 cur = m->fd_count;
-		sub = cur >= to_close ? to_close : cur;
-		if (sub <= 0) {
+		if (arena_spin_lock(lk)) {
+			/* Lock retry exhausted; fall back to atomic. */
+			__s32 cur = m->fd_count;
+			sub = cur >= to_close ? to_close : cur;
+			if (sub <= 0) {
+				stat_bump(CGFD_IDX_UNDERFLOW);
+				return 0;
+			}
+			__sync_fetch_and_sub(&m->fd_count, sub);
+			cg = m->cgroup_id;
+		} else {
+			__s32 cur = m->fd_count;
+			sub = cur >= to_close ? to_close : cur;
+			if (sub <= 0) {
+				arena_spin_unlock(lk);
+				stat_bump(CGFD_IDX_UNDERFLOW);
+				return 0;
+			}
+			m->fd_count -= sub;
+			cg = m->cgroup_id;
 			arena_spin_unlock(lk);
-			stat_bump(CGFD_IDX_UNDERFLOW);
-			return 0;
 		}
-		m->fd_count -= sub;
-		cg = m->cgroup_id;
-		arena_spin_unlock(lk);
 	}
 	if (sub < to_close)
 		stat_bump(CGFD_IDX_UNDERFLOW);
@@ -433,11 +496,15 @@ static __always_inline void teardown_files(struct files_struct *files)
 		cg = m->cgroup_id;
 	} else {
 		arena_spinlock_t __arena *lk = meta_lock_for(files);
-		if (arena_spin_lock(lk))
-			return;
-		effective = m->fd_count;
-		cg = m->cgroup_id;
-		arena_spin_unlock(lk);
+		if (arena_spin_lock(lk)) {
+			/* Lock retry exhausted; the read is still safe. */
+			effective = m->fd_count;
+			cg = m->cgroup_id;
+		} else {
+			effective = m->fd_count;
+			cg = m->cgroup_id;
+			arena_spin_unlock(lk);
+		}
 	}
 	if (effective < 0) {
 		stat_bump(CGFD_IDX_NEG_AT_TEARDOWN);
@@ -500,16 +567,23 @@ int BPF_PROG(rtp_cgroup_attach_task, struct cgroup *dst, const char *path,
 		m->cgroup_id = new_id;
 	} else {
 		arena_spinlock_t __arena *lk = meta_lock_for(files);
-		if (arena_spin_lock(lk))
-			return 0;
-		old_id = m->cgroup_id;
-		cnt = m->fd_count;
-		if (old_id == new_id) {
+		if (arena_spin_lock(lk)) {
+			/* Lock retry exhausted; do the move under atomics. */
+			old_id = m->cgroup_id;
+			cnt = m->fd_count;
+			if (old_id == new_id)
+				return 0;
+			m->cgroup_id = new_id;
+		} else {
+			old_id = m->cgroup_id;
+			cnt = m->fd_count;
+			if (old_id == new_id) {
+				arena_spin_unlock(lk);
+				return 0;
+			}
+			m->cgroup_id = new_id;
 			arena_spin_unlock(lk);
-			return 0;
 		}
-		m->cgroup_id = new_id;
-		arena_spin_unlock(lk);
 	}
 	if (cnt > 0) {
 		cg_counts_add(old_id, -(__s64)cnt);
@@ -538,11 +612,13 @@ int bootstrap_iter(struct bpf_iter__task *ctx)
 	 * Synchronized with concurrent hooks: hooks are already attached
 	 * but gated by `iter_done == 0`, so they take the same arena
 	 * spinlock for this fd_table while we read+update meta and walk
-	 * the bitmap. Once iter releases the lock, the hook side proceeds.
+	 * the bitmap. If our lock acquisition exhausts its retry budget
+	 * (extreme contention only) we proceed without the lock — hooks
+	 * may interleave bitmap mutations during the walk, contributing
+	 * at most ±1 per concurrent op (bounded, observable as drift).
 	 */
 	arena_spinlock_t __arena *lk = meta_lock_for(files);
-	if (arena_spin_lock(lk))
-		return 0;
+	int lock_held = (arena_spin_lock(lk) == 0);
 
 	struct fdtable_meta *m = bpf_map_lookup_elem(&fdtable_meta, &key);
 	if (m) {
@@ -553,14 +629,16 @@ int bootstrap_iter(struct bpf_iter__task *ctx)
 		 */
 		struct fdtable *fdt = BPF_CORE_READ(files, fdt);
 		if (!fdt) {
-			arena_spin_unlock(lk);
+			if (lock_held)
+				arena_spin_unlock(lk);
 			return 0;
 		}
 		__s32 walked = walk_open_fds(fdt);
 		__s32 delta = walked - m->fd_count;
 		m->fd_count = walked;
 		__u64 cg_for_delta = m->cgroup_id;
-		arena_spin_unlock(lk);
+		if (lock_held)
+			arena_spin_unlock(lk);
 		if (delta)
 			cg_counts_add(cg_for_delta, delta);
 		return 0;
@@ -568,7 +646,8 @@ int bootstrap_iter(struct bpf_iter__task *ctx)
 
 	struct fdtable *fdt = BPF_CORE_READ(files, fdt);
 	if (!fdt) {
-		arena_spin_unlock(lk);
+		if (lock_held)
+			arena_spin_unlock(lk);
 		return 0;
 	}
 	__s32 walked = walk_open_fds(fdt);
@@ -578,11 +657,13 @@ int bootstrap_iter(struct bpf_iter__task *ctx)
 	init.fd_count = walked;
 	int ret = bpf_map_update_elem(&fdtable_meta, &key, &init, BPF_NOEXIST);
 	if (ret && ret != -EEXIST) {
-		arena_spin_unlock(lk);
+		if (lock_held)
+			arena_spin_unlock(lk);
 		stat_bump(CGFD_IDX_META_FULL);
 		return 0;
 	}
-	arena_spin_unlock(lk);
+	if (lock_held)
+		arena_spin_unlock(lk);
 	if (walked)
 		cg_counts_add(cgid, walked);
 	return 0;

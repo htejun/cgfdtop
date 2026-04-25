@@ -1,6 +1,6 @@
 #!/bin/bash
 set -uo pipefail
-BIN=/home/htejun/cgfdtop/target/release/examples/jsonl_dump
+BIN=/home/htejun/os/cgfdtop/target/release/examples/jsonl_dump
 
 # Clear ftrace, enable trace_pipe.
 echo > /sys/kernel/tracing/trace 2>/dev/null || true

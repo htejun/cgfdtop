@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
@@ -187,14 +186,37 @@ impl Drop for Watcher {
 }
 
 fn run_loop(mut inotify: Inotify, inner: Arc<Mutex<Inner>>, shutdown: Arc<AtomicBool>) {
+    use std::os::unix::io::AsRawFd;
     let mut buffer = [0u8; 8192];
+    let fd = inotify.as_raw_fd();
     while !shutdown.load(Ordering::Relaxed) {
-        let events = match inotify.read_events_blocking(&mut buffer) {
+        /*
+         * Wait for inotify data with a short timeout so we periodically
+         * re-check the shutdown flag. read_events_blocking() blocks
+         * indefinitely and would hang Ctrl-C exit on idle systems.
+         */
+        let ready = unsafe {
+            let mut read_fds: libc::fd_set = std::mem::zeroed();
+            libc::FD_ZERO(&mut read_fds);
+            libc::FD_SET(fd, &mut read_fds);
+            let mut timeout = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 100_000, /* 100ms */
+            };
+            libc::select(
+                fd + 1,
+                &mut read_fds,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut timeout,
+            )
+        };
+        if ready <= 0 {
+            continue;
+        }
+        let events = match inotify.read_events(&mut buffer) {
             Ok(it) => it,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => {
                 warn!("inotify read failed: {}", e);
                 return;

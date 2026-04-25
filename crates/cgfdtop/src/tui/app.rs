@@ -1,12 +1,8 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-
 use cgfd_collector::Snapshot;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum View {
-    Top,
-    Bar,
+    Table,
     Tree,
 }
 
@@ -21,23 +17,18 @@ pub struct App {
     pub snap: Snapshot,
     pub view: View,
     pub sort: SortKey,
-    pub top_n: usize,
     pub selected: usize,
-    #[allow(dead_code)]
-    pub expanded: HashMap<PathBuf, bool>,
     pub detail: bool,
     pub should_quit: bool,
 }
 
 impl App {
-    pub fn new(top_n: usize) -> Self {
+    pub fn new() -> Self {
         Self {
             snap: Snapshot::empty(),
-            view: View::Top,
+            view: View::Table,
             sort: SortKey::Fds,
-            top_n,
             selected: 0,
-            expanded: HashMap::new(),
             detail: false,
             should_quit: false,
         }
@@ -73,9 +64,14 @@ impl App {
     pub fn on_key(&mut self, c: char) {
         match c {
             'q' => self.should_quit = true,
-            '1' => self.view = View::Top,
-            '2' => self.view = View::Bar,
-            '3' => self.view = View::Tree,
+            '1' => self.view = View::Table,
+            '2' => self.view = View::Tree,
+            't' => {
+                self.view = match self.view {
+                    View::Table => View::Tree,
+                    View::Tree => View::Table,
+                };
+            }
             'f' => {
                 self.sort = SortKey::Fds;
                 self.sort_rows();
@@ -88,8 +84,6 @@ impl App {
                 self.sort = SortKey::Name;
                 self.sort_rows();
             }
-            '+' | '=' => self.top_n = (self.top_n + 5).min(200),
-            '-' | '_' => self.top_n = self.top_n.saturating_sub(5).max(5),
             _ => {}
         }
     }

@@ -1,17 +1,20 @@
 use cgfd_collector::{CgroupRow, Snapshot};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    BarChart, Block, Borders, Cell, LineGauge, Paragraph, Row, Table, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::app::{App, View};
 use super::theme;
 
-const SPARK_WIDTH: usize = 8;
+const SPARK_WIDTH: usize = 12;
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+const COL_FDS: u16 = 8;
+const COL_PCT: u16 = 6;
+const COL_DELTA: u16 = 6;
+const COL_BAR: u16 = 20;
 
 fn sparkline(history: &[i64], width: usize) -> String {
     if history.is_empty() {
@@ -33,19 +36,24 @@ fn sparkline(history: &[i64], width: usize) -> String {
 }
 
 fn truncate_path(p: &str, max: usize) -> String {
-    if p.len() <= max {
-        return p.to_string();
+    if p.chars().count() <= max {
+        return format!("{:<width$}", p, width = max);
     }
     let keep = max.saturating_sub(1);
-    let tail = &p[p.len() - keep..];
-    format!("…{}", tail)
+    let bytes = p.as_bytes();
+    let tail_start = bytes.len().saturating_sub(keep);
+    format!("…{}", &p[tail_start..])
 }
 
 pub fn render(f: &mut Frame, app: &App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(3), /* header */
+            Constraint::Min(0),    /* body   */
+            Constraint::Length(1), /* footer */
+        ])
         .split(area);
 
     render_header(f, chunks[0], &app.snap, app);
@@ -54,18 +62,23 @@ pub fn render(f: &mut Frame, app: &App) {
         render_detail(f, chunks[1], app);
     } else {
         match app.view {
-            View::Top => render_top(f, chunks[1], app),
-            View::Bar => render_bar(f, chunks[1], app),
+            View::Table => render_table(f, chunks[1], app),
             View::Tree => render_tree(f, chunks[1], app),
         }
     }
+
+    render_footer(f, chunks[2], app);
 }
 
 fn render_header(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     let view_label = match app.view {
-        View::Top => "[1]Top",
-        View::Bar => "[2]Bar",
-        View::Tree => "[3]Tree",
+        View::Table => "Table",
+        View::Tree => "Tree",
+    };
+    let sort_label = match app.sort {
+        super::app::SortKey::Fds => "FDs",
+        super::app::SortKey::Delta => "Δ/s",
+        super::app::SortKey::Name => "name",
     };
 
     let mut line: Vec<Span> = vec![
@@ -74,26 +87,26 @@ fn render_header(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
             " {:>9} fds   {:>5} cgroups   {:>4} watches   ",
             s.total_fds, s.total_cgroups, s.inotify_watches,
         )),
-        Span::styled(view_label, Style::default().fg(theme::ACCENT)),
-        Span::raw("   sort: "),
-        Span::raw(format!("{:?}", app.sort)),
+        Span::styled(
+            format!("view: {}", view_label),
+            Style::default().fg(theme::ACCENT),
+        ),
+        Span::raw("   "),
+        Span::styled(
+            format!("sort: {}", sort_label),
+            Style::default().fg(theme::ACCENT),
+        ),
     ];
 
     let h = &s.health;
     if !h.iter_done {
         line.push(Span::raw("   "));
-        line.push(Span::styled(
-            "[scanning…]",
-            Style::default().fg(theme::WARN),
-        ));
+        line.push(Span::styled("[scanning…]", Style::default().fg(theme::WARN)));
     }
     if h.cg_full > 0 || h.meta_full > 0 {
         line.push(Span::raw("   "));
         line.push(Span::styled(
-            format!(
-                "[map full meta={} cg={}]",
-                h.meta_full, h.cg_full
-            ),
+            format!("[map full meta={} cg={}]", h.meta_full, h.cg_full),
             Style::default().fg(theme::ERROR).add_modifier(Modifier::BOLD),
         ));
     }
@@ -109,15 +122,48 @@ fn render_header(f: &mut Frame, area: Rect, s: &Snapshot, app: &App) {
     f.render_widget(p, area);
 }
 
-fn render_top(f: &mut Frame, area: Rect, app: &App) {
+fn render_footer(f: &mut Frame, area: Rect, app: &App) {
+    let detail_hint = if app.detail {
+        "Esc: close detail"
+    } else {
+        "Enter: detail"
+    };
+    let line = Line::from(vec![
+        Span::styled(" 1", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":table  "),
+        Span::styled("2", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":tree  "),
+        Span::styled("t", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":toggle  │  "),
+        Span::styled("f", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":sort fds  "),
+        Span::styled("d", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":delta  "),
+        Span::styled("n", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":name  │  "),
+        Span::styled("↑↓", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":move  "),
+        Span::raw(detail_hint),
+        Span::raw("  │  "),
+        Span::styled("q", Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(":quit"),
+    ]);
+    let p = Paragraph::new(line).style(Style::default().fg(theme::DIM));
+    f.render_widget(p, area);
+}
+
+fn render_table(f: &mut Frame, area: Rect, app: &App) {
     let s = &app.snap;
-    let path_w = (area.width as usize).saturating_sub(40).max(20);
+    let path_w = (area.width as usize)
+        .saturating_sub(/* borders */ 2 + COL_FDS as usize + COL_PCT as usize + COL_DELTA as usize + SPARK_WIDTH + /* gutters */ 4)
+        .max(20);
+
     let header = Row::new(vec![
         Cell::from("Cgroup"),
-        Cell::from("FDs"),
-        Cell::from("%"),
-        Cell::from("Δ/s"),
-        Cell::from("Spark"),
+        Cell::from(format!("{:>w$}", "FDs", w = COL_FDS as usize)),
+        Cell::from(format!("{:>w$}", "%", w = COL_PCT as usize)),
+        Cell::from(format!("{:>w$}", "Δ/s", w = COL_DELTA as usize)),
+        Cell::from("History"),
     ])
     .style(Style::default().add_modifier(Modifier::BOLD));
 
@@ -141,9 +187,9 @@ fn render_top(f: &mut Frame, area: Rect, app: &App) {
             };
             Row::new(vec![
                 Cell::from(path),
-                Cell::from(format!("{:>7}", r.count)),
-                Cell::from(format!("{:>5.1}", r.pct_of_total)),
-                Cell::from(format!("{:>+5}", r.delta)),
+                Cell::from(format!("{:>w$}", r.count, w = COL_FDS as usize)),
+                Cell::from(format!("{:>w$.1}", r.pct_of_total, w = COL_PCT as usize)),
+                Cell::from(format!("{:>+w$}", r.delta, w = COL_DELTA as usize)),
                 Cell::from(spark),
             ])
             .style(style)
@@ -152,54 +198,24 @@ fn render_top(f: &mut Frame, area: Rect, app: &App) {
 
     let widths = [
         Constraint::Min(20),
-        Constraint::Length(8),
-        Constraint::Length(6),
-        Constraint::Length(6),
+        Constraint::Length(COL_FDS),
+        Constraint::Length(COL_PCT),
+        Constraint::Length(COL_DELTA),
         Constraint::Length(SPARK_WIDTH as u16),
     ];
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(Block::default().borders(Borders::ALL).title("cgroups"));
+    let table = Table::new(rows, widths).header(header).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Cgroups (History = recent FD-count sparkline, last ~60 ticks)"),
+    );
     f.render_widget(table, area);
-}
-
-fn render_bar(f: &mut Frame, area: Rect, app: &App) {
-    let take = app.top_n.min(app.snap.rows.len());
-    let owned: Vec<(String, u64)> = app.snap.rows[..take]
-        .iter()
-        .map(|r| {
-            let p = if r.path.as_os_str().is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}", r.path.display())
-            };
-            (truncate_path(&p, 24), r.count.max(0) as u64)
-        })
-        .collect();
-    let data: Vec<(&str, u64)> = owned.iter().map(|(s, v)| (s.as_str(), *v)).collect();
-    let bar = BarChart::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Top {} cgroups by FD count", take)),
-        )
-        .bar_width(3)
-        .bar_gap(1)
-        .bar_style(Style::default().fg(theme::ACCENT))
-        .value_style(
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .data(data.as_slice());
-    f.render_widget(bar, area);
 }
 
 fn render_tree(f: &mut Frame, area: Rect, app: &App) {
     use std::collections::BTreeMap;
 
-    // Build a map: path -> (self_fds, total_fds (subtree)).
+    /* Aggregate self-fds per cgroup, then propagate to ancestors. */
     let mut self_fds: BTreeMap<String, i64> = BTreeMap::new();
     for r in &app.snap.rows {
         let key = if r.path.as_os_str().is_empty() {
@@ -228,39 +244,96 @@ fn render_tree(f: &mut Frame, area: Rect, app: &App) {
 
     let total = subtree.get("/").copied().unwrap_or(1).max(1) as f64;
 
-    let mut lines: Vec<Line> = Vec::new();
+    /* Layout:  [name col, padded][FDs][%][bar]
+     * name col = inner_width - (col_fds + col_pct + col_bar + 3 gutters)
+     */
+    let inner_width = area.width.saturating_sub(2) as usize; /* minus borders */
+    let fixed = COL_FDS as usize + COL_PCT as usize + COL_BAR as usize + 3 /* gutters */;
+    let name_col = inner_width.saturating_sub(fixed).max(20);
+
     let mut paths: Vec<&String> = subtree.keys().collect();
     paths.sort();
+    let mut lines: Vec<Line> = Vec::with_capacity(paths.len());
+
     for p in paths {
         let depth = if p == "/" {
             0
         } else {
             p.matches('/').count()
         };
-        let indent = "  ".repeat(depth);
-        let last = if p == "/" {
+        let leaf = if p == "/" {
             "/".to_string()
         } else {
             p.rsplit('/').next().unwrap_or("/").to_string()
         };
+        /* Render name as "  ├ leaf" with 2-char-per-depth indent. */
+        let prefix = if depth == 0 {
+            String::new()
+        } else {
+            format!("{}└ ", "  ".repeat(depth - 1))
+        };
+        let name = format!("{}{}", prefix, leaf);
+        let name_padded = if name.chars().count() > name_col {
+            let truncated = name
+                .chars()
+                .take(name_col.saturating_sub(1))
+                .collect::<String>();
+            format!("{}…", truncated)
+        } else {
+            format!("{:<width$}", name, width = name_col)
+        };
+
         let st = subtree[p];
-        let _self_only = self_fds.get(p).copied().unwrap_or(0);
         let pct = (st as f64) / total * 100.0;
-        let bar_w = 20;
-        let filled = ((pct / 100.0) * bar_w as f64).round() as usize;
-        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+        let filled = ((pct / 100.0) * COL_BAR as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled.min(COL_BAR as usize)),
+            "░".repeat((COL_BAR as usize).saturating_sub(filled))
+        );
+
         lines.push(Line::from(vec![
-            Span::raw(indent),
-            Span::raw(last),
-            Span::raw("  "),
-            Span::styled(format!("{:>7}", st), Style::default().fg(theme::ACCENT)),
-            Span::raw(format!("  {:>5.1}%  ", pct)),
+            Span::raw(name_padded),
+            Span::raw(" "),
+            Span::styled(
+                format!("{:>w$}", st, w = COL_FDS as usize),
+                Style::default().fg(theme::ACCENT),
+            ),
+            Span::raw(" "),
+            Span::raw(format!("{:>w$.1}%", pct, w = COL_PCT as usize - 1)),
+            Span::raw(" "),
             Span::styled(bar, Style::default().fg(theme::DIM)),
         ]));
     }
 
-    let p = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("tree"))
+    let header = Line::from(vec![
+        Span::styled(
+            format!("{:<width$}", "Cgroup tree", width = name_col),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{:>w$}", "FDs", w = COL_FDS as usize),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{:>w$}", "%", w = COL_PCT as usize),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{:<w$}", "subtree share", w = COL_BAR as usize),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ]);
+
+    let mut all_lines = Vec::with_capacity(lines.len() + 1);
+    all_lines.push(header);
+    all_lines.extend(lines);
+
+    let p = Paragraph::new(all_lines)
+        .block(Block::default().borders(Borders::ALL).title("Tree"))
         .wrap(Wrap { trim: false });
     f.render_widget(p, area);
 }
@@ -289,32 +362,10 @@ fn render_detail(f: &mut Frame, area: Rect, app: &App) {
                     r.delta, r.pct_of_total
                 )),
                 Line::from(""),
-                Line::from(Span::raw(format!("history: {}", spark))),
-                Line::from(""),
-                Line::from("press Enter / Esc to return"),
+                Line::from(Span::raw(format!("history (sparkline): {}", spark))),
             ]
         }
     };
-    let p = Paragraph::new(body)
-        .block(Block::default().borders(Borders::ALL).title("detail"));
+    let p = Paragraph::new(body).block(Block::default().borders(Borders::ALL).title("Detail"));
     f.render_widget(p, area);
-
-    /* faint health line at the bottom */
-    if area.height > 4 {
-        let h = &app.snap.health;
-        let line = format!(
-            " iter_done={}  meta_full={}  cg_full={}  underflow={}  neg_at_teardown={}",
-            h.iter_done, h.meta_full, h.cg_full, h.underflow, h.neg_at_teardown,
-        );
-        let lg = LineGauge::default()
-            .label(line)
-            .filled_style(Style::default().fg(theme::DIM));
-        let bottom = Rect {
-            x: area.x + 1,
-            y: area.bottom().saturating_sub(2),
-            width: area.width.saturating_sub(2),
-            height: 1,
-        };
-        f.render_widget(lg, bottom);
-    }
 }

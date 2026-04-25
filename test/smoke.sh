@@ -3,11 +3,11 @@
 # programs loaded and the bootstrap iter set iter_done=1.
 set -euo pipefail
 
-BIN=/home/htejun/cgfdtop/target/release/examples/jsonl_dump
-OUT=/home/htejun/cgfdtop/results/smoke.jsonl
-LOG=/home/htejun/cgfdtop/results/smoke.log
+BIN=/home/htejun/os/cgfdtop/target/release/examples/jsonl_dump
+OUT=/home/htejun/os/cgfdtop/results/smoke.jsonl
+LOG=/home/htejun/os/cgfdtop/results/smoke.log
 
-mkdir -p /home/htejun/cgfdtop/results
+mkdir -p /home/htejun/os/cgfdtop/results
 
 # Ensure cgroup-v2 root has +cpu controller for downstream tests.
 echo "+pids +cpu" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true

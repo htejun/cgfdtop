@@ -224,6 +224,7 @@ dependencies = [
  "inotify",
  "libbpf-cargo",
  "libbpf-rs",
+ "libc",
  "log",
  "plain",
  "thiserror 1.0.69",

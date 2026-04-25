@@ -12,6 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use libbpf_rs::skel::{OpenSkel, Skel, SkelBuilder};
 use libbpf_rs::MapCore;
+use libbpf_rs::PrintLevel;
 use log::{debug, info, warn};
 
 use crate::bpf_intf::*;
@@ -80,6 +81,22 @@ impl Collector {
     /// Attach hooks, prime the maps via the bootstrap iter, and start
     /// the inotify and aggregation threads.
     pub fn start(self) -> Result<CollectorHandle> {
+        /*
+         * Route libbpf's own logging through the `log` crate instead
+         * of having it spam stderr. The `kprobe put_files_struct.part.0`
+         * not-found warning is the most common one, expected on
+         * kernels without GCC hot/cold split, and would otherwise
+         * splatter the TUI on those kernels.
+         */
+        libbpf_rs::set_print(Some((PrintLevel::Debug, |level, msg| {
+            let line = msg.trim_end();
+            match level {
+                PrintLevel::Debug => log::debug!("libbpf: {}", line),
+                PrintLevel::Info => log::info!("libbpf: {}", line),
+                PrintLevel::Warn => log::debug!("libbpf: {}", line),
+            }
+        })));
+
         // The skeleton holds a borrow of `open_object` for its lifetime,
         // so we keep `open_object` boxed and stash it next to the skel.
         let mut open_object = self.open_object;
@@ -111,8 +128,14 @@ impl Collector {
          * iter itself) coordinates per-fd_table via the arena lock
          * table. Once iter completes, we flip iter_done so hooks
          * bypass the lock and run on the lock-free fast path.
+         *
+         * The kprobe on `put_files_struct.part.0` is optional — kernels
+         * that didn't get the GCC hot/cold split don't have that
+         * symbol. The fentry on `put_files_struct` covers the cleanup
+         * on those kernels, so we silently skip the kprobe if attach
+         * fails.
          */
-        skel.attach().context("attach BPF skeleton")?;
+        attach_with_optional_kprobe(&mut skel).context("attach BPF skeleton")?;
         run_bootstrap_iter(&mut skel).context("bootstrap iter")?;
         set_stat(&skel, CGFD_IDX_ITER_DONE, 1).context("set iter_done")?;
 
@@ -209,6 +232,39 @@ impl Drop for CollectorHandle {
             let _ = t.join();
         }
     }
+}
+
+fn attach_with_optional_kprobe(skel: &mut MainSkel<'_>) -> Result<()> {
+    use libbpf_rs::ProgramMut;
+    /*
+     * Mirror skel.attach() but tolerate the
+     * `put_files_struct.part.0` kprobe failing to attach (kernel
+     * may not have the GCC hot/cold split symbol).
+     */
+    let progs: Vec<ProgramMut<'_>> = skel.object_mut().progs_mut().collect();
+    for prog in progs {
+        let name = prog.name().to_string_lossy().to_string();
+        match prog.attach() {
+            Ok(link) => {
+                std::mem::forget(link);
+            }
+            Err(e) => {
+                if name.contains("put_files_struct_part") {
+                    log::warn!(
+                        "optional kprobe '{}' could not attach (likely \
+                         no .part.0 symbol on this kernel): {} — \
+                         continuing; fentry/put_files_struct still covers \
+                         teardown on this build.",
+                        name,
+                        e
+                    );
+                    continue;
+                }
+                return Err(anyhow!("attach prog '{}' failed: {}", name, e));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_bootstrap_iter(skel: &mut MainSkel<'_>) -> Result<()> {

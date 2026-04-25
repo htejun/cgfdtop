@@ -32,9 +32,6 @@ struct Cli {
     /// Aggregation tick (milliseconds).
     #[arg(long, default_value_t = 1000)]
     tick_ms: u64,
-    /// Top-N for the bar view.
-    #[arg(long, default_value_t = 20)]
-    top_n: usize,
     /// Stream JSONL snapshots to stdout instead of running the TUI.
     #[arg(long)]
     no_tui: bool,
@@ -76,17 +73,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    run_tui(handle.subscribe(), cli.top_n)
+    run_tui(handle.subscribe())
 }
 
-fn run_tui(snapshots: Receiver<Snapshot>, top_n: usize) -> Result<()> {
+fn run_tui(snapshots: Receiver<Snapshot>) -> Result<()> {
     enable_raw_mode().context("enable_raw_mode")?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen).context("enter alt screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("Terminal::new")?;
 
-    let result = tui_loop(&mut terminal, snapshots, top_n);
+    let result = tui_loop(&mut terminal, snapshots);
 
     disable_raw_mode().ok();
     execute!(io::stdout(), LeaveAlternateScreen).ok();
@@ -97,9 +94,8 @@ fn run_tui(snapshots: Receiver<Snapshot>, top_n: usize) -> Result<()> {
 fn tui_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     snapshots: Receiver<Snapshot>,
-    top_n: usize,
 ) -> Result<()> {
-    let mut app = App::new(top_n);
+    let mut app = App::new();
 
     /* Spawn a key reader so we can select! across snapshots and input. */
     let (key_tx, key_rx) = unbounded::<KeyEvent>();
